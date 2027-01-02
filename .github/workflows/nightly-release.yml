@@ -1,0 +1,139 @@
+name: Nightly Release
+
+on:
+  schedule:
+    # 06:00 Asia/Shanghai (UTC+8) = 22:00 UTC
+    - cron: '0 22 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild and replace release even if this commit was already released'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Resolve upstream default branch and commit
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          upstream="DeusData/codebase-memory-mcp"
+          upstream_branch="$(gh api "repos/${upstream}" --jq .default_branch)"
+          echo "Upstream default branch: ${upstream_branch}"
+
+          commit="$(gh api "repos/${upstream}/git/ref/heads/${upstream_branch}" --jq .object.sha)"
+          short_sha="${commit:0:12}"
+          version="0.0.0-dev+g${short_sha}"
+          tag="nightly-g${short_sha}"
+
+          skip=false
+          if [[ "${FORCE}" != "true" ]] && gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists for ${commit}; skipping build."
+            skip=true
+          fi
+
+          {
+            echo "branch=${upstream_branch}"
+            echo "commit=${commit}"
+            echo "short_sha=${short_sha}"
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "skip=${skip}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout upstream commit
+        if: steps.sync.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: DeusData/codebase-memory-mcp
+          ref: ${{ steps.sync.outputs.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install build dependencies
+        if: steps.sync.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y zlib1g-dev
+
+      - name: Build and verify linux-amd64 binary
+        if: steps.sync.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.sync.outputs.version }}
+        run: |
+          set -euo pipefail
+          scripts/build.sh --version "${VERSION}" CC=gcc CXX=g++
+          strip build/c/codebase-memory-mcp
+          actual_version="$(./build/c/codebase-memory-mcp --version)"
+          expected_version="codebase-memory-mcp ${VERSION}"
+          if [[ "${actual_version}" != "${expected_version}" ]]; then
+            echo "Version mismatch: expected '${expected_version}', got '${actual_version}'" >&2
+            exit 1
+          fi
+          ./build/c/codebase-memory-mcp --help >/dev/null
+          ls -lh build/c/codebase-memory-mcp
+
+      - name: Package release assets
+        if: steps.sync.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar -czf dist/codebase-memory-mcp-linux-amd64.tar.gz -C build/c codebase-memory-mcp
+          (cd dist && sha256sum codebase-memory-mcp-linux-amd64.tar.gz > checksums.txt)
+          cat dist/checksums.txt
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        if: steps.sync.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.sync.outputs.tag }}
+          COMMIT: ${{ steps.sync.outputs.commit }}
+          VERSION: ${{ steps.sync.outputs.version }}
+          BRANCH: ${{ steps.sync.outputs.branch }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          if [[ "${FORCE}" == "true" ]] && gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release delete "${TAG}" --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag
+          fi
+          gh release create "${TAG}" \
+            dist/codebase-memory-mcp-linux-amd64.tar.gz \
+            dist/checksums.txt \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_REF_NAME}" \
+            --latest \
+            --title "${TAG}" \
+            --notes "Automated nightly build of \`DeusData/codebase-memory-mcp\` (\`${BRANCH}@${COMMIT}\`, version \`${VERSION}\`)."
+
+      - name: Prune old nightly releases (keep latest 5)
+        if: steps.sync.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mapfile -t tags < <(
+            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '.[] | select(.tag_name | startswith("nightly-g")) | .tag_name'
+          )
+          if (( ${#tags[@]} > 5 )); then
+            for old_tag in "${tags[@]:5}"; do
+              echo "Deleting old release ${old_tag}"
+              gh release delete "${old_tag}" --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag || true
+            done
+          fi
